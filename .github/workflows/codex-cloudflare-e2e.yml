@@ -1,0 +1,68 @@
+name: Codex Cloudflare runner E2E
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  producer:
+    name: Cloudflare runner producer
+    runs-on:
+      - cloudflare-standard-3
+      - cloudflare-cache
+    timeout-minutes: 15
+    steps:
+      - name: Verify runner and Docker-in-Docker
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(id -un)" = runner
+          test -n "${RUNNER_NAME}"
+          test "${ImageOS}" = cloudflare-ubuntu-24.04
+          docker info
+          container_name="cf-runners-e2e-${GITHUB_RUN_ID}"
+          docker run --name "${container_name}" alpine:3.20 sh -c 'printf docker-ok > /tmp/marker'
+          docker cp "${container_name}:/tmp/marker" .docker-marker
+          test "$(cat .docker-marker)" = docker-ok
+          docker rm "${container_name}"
+          if docker ps -a --format '{{.Names}}' | grep -Fx "${container_name}"; then
+            echo "Docker test container was not cleaned up" >&2
+            exit 1
+          fi
+      - name: Create cache payload
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p .e2e-cache
+          printf 'cloudflare-runner-cache-%s\n' "${GITHUB_RUN_ID}" > .e2e-cache/value
+      - name: Save Actions cache through deployed runner proxy
+        uses: actions/cache@v4
+        with:
+          path: .e2e-cache
+          key: cf-runners-e2e-${{ github.run_id }}
+
+  consumer:
+    name: Cloudflare runner consumer
+    needs: producer
+    runs-on:
+      - cloudflare-standard-3
+      - cloudflare-cache
+    timeout-minutes: 15
+    steps:
+      - name: Restore Actions cache through deployed runner proxy
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .e2e-cache
+          key: cf-runners-e2e-${{ github.run_id }}
+      - name: Verify cache hit and Docker cleanup path
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "${{ steps.restore.outputs.cache-hit }}" = true
+          test "$(cat .e2e-cache/value)" = "cloudflare-runner-cache-${GITHUB_RUN_ID}"
+          docker info
+          docker run --rm alpine:3.20 sh -c 'test -f /etc/os-release'
+          test -z "$(docker ps -aq)"
