@@ -118,14 +118,21 @@ export async function deleteGitHubRunner(
   return { kind: "failed", status: response.status };
 }
 
+const githubJobCancellationDetailSchema = z.object({
+  status: z.string(),
+  run_id: z.number().int().positive(),
+});
+
 export type GitHubJobCancellationResult =
   | { kind: "cancelled" }
   | { kind: "already-completed" }
   | { kind: "github-error"; status: number };
 
 /**
- * Cancel a workflow job whose runner can never report back (its Container
- * stopped before the job completed). Without cancellation the job spins
+ * Cancel the workflow run of a job whose runner can never report back (its
+ * Container stopped before the job completed). The REST API has no per-job
+ * cancellation, so the run — which cannot reach a good conclusion without
+ * this job — is cancelled instead. Without cancellation the job spins
  * `in_progress` on GitHub until the runner-loss watchdog concludes it, many
  * minutes later. Requires the GitHub App to hold the Actions write permission.
  */
@@ -134,17 +141,41 @@ export async function cancelGitHubJob(
   jobId: string,
   dependencies: ProvisionDependencies = defaultDependencies,
 ): Promise<GitHubJobCancellationResult> {
+  const detailResponse = await dependencies.fetch(
+    `https://api.github.com/repos/${encodeURIComponent(credentials.owner)}/${encodeURIComponent(
+      credentials.repository,
+    )}/actions/jobs/${encodeURIComponent(jobId)}`,
+    { headers: githubHeaders(credentials.token) },
+  );
+
+  if (!detailResponse.ok) {
+    console.error("Could not inspect the abandoned GitHub job", { jobId, status: detailResponse.status });
+    return { kind: "github-error", status: detailResponse.status };
+  }
+
+  const detail = githubJobCancellationDetailSchema.safeParse(await detailResponse.json());
+  if (!detail.success) {
+    console.error("Could not parse the abandoned GitHub job", { jobId });
+    return { kind: "github-error", status: 0 };
+  }
+
+  // The watchdog or a graceful shutdown may already have concluded the job —
+  // and with it the run — while recovery was pending.
+  if (detail.data.status === "completed") {
+    return { kind: "already-completed" };
+  }
+
   const response = await dependencies.fetch(
     `https://api.github.com/repos/${encodeURIComponent(credentials.owner)}/${encodeURIComponent(
       credentials.repository,
-    )}/actions/jobs/${encodeURIComponent(jobId)}/cancel`,
+    )}/actions/runs/${detail.data.run_id}/cancel`,
     { method: "POST", headers: githubHeaders(credentials.token) },
   );
 
   if (response.ok) {
     return { kind: "cancelled" };
   }
-  // 409 Conflict: the job already reached a conclusion on GitHub (for example
+  // 409 Conflict: the run already reached a conclusion on GitHub (for example
   // the completion webhook is merely in flight) — nothing left to cancel.
   if (response.status === 409) {
     return { kind: "already-completed" };

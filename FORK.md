@@ -99,7 +99,9 @@ watchdog concluded them):
 4. **When a container stops before GitHub reports the job complete, the job
    keeps running on GitHub.** Scheduler recovery now cancels the abandoned job
    through the GitHub API (best-effort, never blocking recovery) so the
-   workflow ends immediately instead of waiting for GitHub's watchdog. This
+   workflow ends immediately instead of waiting for GitHub's watchdog. The
+   REST API has no per-job cancellation, so the job's workflow run — which
+   cannot reach a good conclusion without the dead job — is cancelled. This
    needs the GitHub App's Actions permission set to read **and write**.
 
 ## Deploying this fork

@@ -222,27 +222,51 @@ describe("provisionRunner", () => {
     await expect(deleteGitHubRunner(credentials, 123, { fetch })).resolves.toEqual({ kind: "busy" });
   });
 
-  it("cancels the abandoned job through the GitHub API", async () => {
-    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+  it("cancels the abandoned job's workflow run through the GitHub API", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ status: "in_progress", run_id: 4_903_532_884 }))
+      .mockResolvedValueOnce(new Response(null, { status: 202 }));
 
     await expect(cancelGitHubJob(credentials, "150828698290", { fetch })).resolves.toEqual({ kind: "cancelled" });
 
-    expect(fetch).toHaveBeenCalledWith(
-      "https://api.github.com/repos/biw/cloudflare-github-actions-runner/actions/jobs/150828698290/cancel",
+    expect(fetch).toHaveBeenNthCalledWith(
+      1,
+      "https://api.github.com/repos/biw/cloudflare-github-actions-runner/actions/jobs/150828698290",
       expect.objectContaining({
-        method: "POST",
         headers: expect.objectContaining({
           Authorization: "Bearer github-token",
           "User-Agent": "cloudflare-github-actions-runner",
         }),
       }),
     );
+    expect(fetch).toHaveBeenNthCalledWith(
+      2,
+      "https://api.github.com/repos/biw/cloudflare-github-actions-runner/actions/runs/4903532884/cancel",
+      expect.objectContaining({ method: "POST" }),
+    );
   });
 
-  it("treats a cancellation conflict as an already-completed job", async () => {
-    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 409 }));
+  it("skips cancellation when the job already concluded on GitHub", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ status: "completed", run_id: 4_903_532_884 }));
 
-    await expect(cancelGitHubJob(credentials, "1", { fetch })).resolves.toEqual({ kind: "already-completed" });
+    await expect(cancelGitHubJob(credentials, "150828698290", { fetch })).resolves.toEqual({
+      kind: "already-completed",
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a cancellation conflict as an already-completed run", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(Response.json({ status: "in_progress", run_id: 4_903_532_884 }))
+      .mockResolvedValueOnce(new Response(null, { status: 409 }));
+
+    await expect(cancelGitHubJob(credentials, "150828698290", { fetch })).resolves.toEqual({
+      kind: "already-completed",
+    });
   });
 
   it("surfaces GitHub cancellation errors without throwing", async () => {
