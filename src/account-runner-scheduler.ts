@@ -5,7 +5,7 @@ import type { WorkerEnvironment } from "./environment";
 import type { GitHubRepositoryTarget } from "./github-repository";
 import { githubTokenForRunner, type GitHubAppDependencies } from "./github-app";
 import { GitHubJobAssignmentClient, type GitHubJobDetail } from "./github-job-assignment";
-import { deleteGitHubRunner } from "./provision";
+import { cancelGitHubJob, deleteGitHubRunner } from "./provision";
 import { assignResourceTraceRunner } from "./resource-traces";
 import { startRunnerProvisioningWorkflows } from "./runner-provisioning-workflow";
 import { runnerProfileSchema, type RunnerProfile } from "./runner-profiles";
@@ -268,6 +268,8 @@ export class AccountRunnerScheduler extends DurableObject<WorkerEnvironment> {
     { timestamp: number; cursor: number; runId?: string; page: number }
   >();
   assignmentDependencies?: GitHubAppDependencies;
+  /** Injectable GitHub API access for abandoned-job cancellation (durable tests). */
+  cancellationDependencies?: GitHubAppDependencies;
 
   constructor(ctx: DurableObjectState, env: WorkerEnvironment) {
     super(ctx, env);
@@ -1277,6 +1279,42 @@ export class AccountRunnerScheduler extends DurableObject<WorkerEnvironment> {
     return { accepted: true, admissions: [] };
   }
 
+  /**
+   * Best-effort cancellation of a job abandoned by a dead Container. Never
+   * throws: recovery must proceed and release the reservation regardless of
+   * the GitHub API outcome.
+   */
+  private async cancelAbandonedJob(job: JobRow): Promise<void> {
+    const dependencies = this.cancellationDependencies;
+    try {
+      const token = await githubTokenForRunner(this.env, job.github_installation_id, dependencies);
+      if (token === undefined) {
+        this.recordEvent("github-job-cancel-token-unavailable", { jobId: job.job_id });
+        return;
+      }
+      const result = await cancelGitHubJob(
+        { owner: job.github_owner, repository: job.github_repository, token },
+        job.job_id,
+        dependencies === undefined ? undefined : { fetch: (input, init) => dependencies.fetch(input, init) },
+      );
+      if (result.kind === "cancelled") {
+        this.recordEvent("github-job-cancelled", { jobId: job.job_id });
+      } else if (result.kind === "already-completed") {
+        this.recordEvent("github-job-cancel-already-completed", { jobId: job.job_id });
+      } else {
+        this.recordEvent("github-job-cancel-failed", {
+          jobId: job.job_id,
+          detail: { status: result.status },
+        });
+      }
+    } catch (error) {
+      this.recordEvent("github-job-cancel-failed", {
+        jobId: job.job_id,
+        detail: { error: error instanceof Error ? error.message : String(error) },
+      });
+    }
+  }
+
   private async retryRunnerCleanup(job: JobRow): Promise<void> {
     const timestamp = now();
     if (job.runner_id === null) {
@@ -1366,6 +1404,14 @@ export class AccountRunnerScheduler extends DurableObject<WorkerEnvironment> {
       );
       // eslint-disable-next-line no-await-in-loop -- each deletion is an account-scoped recovery action.
       await this.retryRunnerCleanup(job);
+      if (!awaitingContainerStop) {
+        // The Container stopped before GitHub reported completion, so the job
+        // is still `in_progress` on GitHub, pinned to a runner that can never
+        // report back. Cancel it so the workflow ends immediately instead of
+        // waiting for GitHub's runner-loss watchdog.
+        // eslint-disable-next-line no-await-in-loop -- best-effort cancellation must not block recovery.
+        await this.cancelAbandonedJob(job);
+      }
       this.releaseJob(
         job,
         awaitingContainerStop ? "completed" : "failed",

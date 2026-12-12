@@ -595,4 +595,57 @@ describe("AccountRunnerScheduler JIT cache assignments", () => {
     await scheduler.provisioningFailed(source.jobId, "current workflow failed", replacementName);
     expect((await scheduler.status()).jobs.find((entry) => entry.jobId === source.jobId)?.status).toBe("failed");
   });
+
+  it("cancels the abandoned GitHub job when a container stops before completion", async () => {
+    const scheduler = env.RUNNER_SCHEDULER.getByName("abandoned-job-cancel");
+    const abandonedJob = job("1900", "cf-standard-3-job-1900", "refs/heads/main");
+    const settledJob = job("1910", "cf-standard-3-job-1910", "refs/heads/main");
+
+    await scheduler.submit(abandonedJob);
+    await scheduler.submit(settledJob);
+    await runInDurableObject(scheduler, async (_instance, state) => {
+      // One runner died mid-job without GitHub reporting completion; the other
+      // finished its job and only the container exit remains to be observed.
+      state.storage.sql.exec(
+        `UPDATE scheduler_jobs
+         SET status = 'stopped-awaiting-completion', runner_id = 1900, recovery_due_at = 1
+         WHERE job_id = ?`,
+        abandonedJob.jobId,
+      );
+      state.storage.sql.exec(
+        `UPDATE scheduler_jobs
+         SET status = 'releasing', runner_id = 1910, recovery_due_at = 1
+         WHERE job_id = ?`,
+        settledJob.jobId,
+      );
+    });
+
+    // `alarm` is a reserved RPC name, so fire the recovery sweep from inside
+    // the object, exactly as the runtime does.
+    await runInDurableObject(scheduler, async (instance) => {
+      await instance.alarm();
+    });
+
+    await runInDurableObject(scheduler, async (_instance, state) => {
+      // SAFETY: the query selects exactly these two columns from scheduler_events.
+      const cancellations = state.storage.sql
+        .exec(`SELECT job_id, kind FROM scheduler_events WHERE kind LIKE 'github-job-cancel%' ORDER BY job_id`)
+        .toArray() as { job_id: string; kind: string }[];
+      // The mid-job runner's job is cancelled (the test environment holds no
+      // GitHub App credentials, so recovery stops at token acquisition —
+      // proving the attempt without a live API call), while the completed
+      // job is never cancelled.
+      expect(cancellations).toEqual([{ job_id: abandonedJob.jobId, kind: "github-job-cancel-token-unavailable" }]);
+      // SAFETY: the query selects exactly this column for these two rows.
+      const statuses = state.storage.sql
+        .exec(`SELECT job_id, status FROM scheduler_jobs WHERE job_id IN (?, ?)`, abandonedJob.jobId, settledJob.jobId)
+        .toArray() as { job_id: string; status: string }[];
+      expect(statuses).toEqual(
+        expect.arrayContaining([
+          { job_id: abandonedJob.jobId, status: "failed" },
+          { job_id: settledJob.jobId, status: "completed" },
+        ]),
+      );
+    });
+  });
 });

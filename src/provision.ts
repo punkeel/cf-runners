@@ -118,6 +118,41 @@ export async function deleteGitHubRunner(
   return { kind: "failed", status: response.status };
 }
 
+export type GitHubJobCancellationResult =
+  | { kind: "cancelled" }
+  | { kind: "already-completed" }
+  | { kind: "github-error"; status: number };
+
+/**
+ * Cancel a workflow job whose runner can never report back (its Container
+ * stopped before the job completed). Without cancellation the job spins
+ * `in_progress` on GitHub until the runner-loss watchdog concludes it, many
+ * minutes later. Requires the GitHub App to hold the Actions write permission.
+ */
+export async function cancelGitHubJob(
+  credentials: GitHubRunnerCredentials,
+  jobId: string,
+  dependencies: ProvisionDependencies = defaultDependencies,
+): Promise<GitHubJobCancellationResult> {
+  const response = await dependencies.fetch(
+    `https://api.github.com/repos/${encodeURIComponent(credentials.owner)}/${encodeURIComponent(
+      credentials.repository,
+    )}/actions/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: "POST", headers: githubHeaders(credentials.token) },
+  );
+
+  if (response.ok) {
+    return { kind: "cancelled" };
+  }
+  // 409 Conflict: the job already reached a conclusion on GitHub (for example
+  // the completion webhook is merely in flight) — nothing left to cancel.
+  if (response.status === 409) {
+    return { kind: "already-completed" };
+  }
+  console.error("Could not cancel the abandoned GitHub job", { jobId, status: response.status });
+  return { kind: "github-error", status: response.status };
+}
+
 export async function provisionRunner(
   env: GitHubRunnerEnvironment,
   credentials: GitHubRunnerCredentials,

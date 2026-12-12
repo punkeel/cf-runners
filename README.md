@@ -90,7 +90,7 @@ jobs:
 
 Configure these five Worker secrets once with the Cloudflare dashboard or `wrangler secret put`: `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_WEBHOOK_SECRET`, `RESOURCE_TRACE_SIGNING_KEY`, and `RUNNER_CACHE_SIGNING_KEY`. The deployment workflow updates code and container images while preserving those secrets.
 
-Install the GitHub App for the configured `GITHUB_RUNNER_OWNER` and enable `workflow_job` webhooks. The app needs Actions read, Administration write, and Checks write permissions so the Worker can create just-in-time runners and report eligibility failures.
+Install the GitHub App for the configured `GITHUB_RUNNER_OWNER` and enable `workflow_job` webhooks. The app needs Actions read and write, Administration write, and Checks write permissions so the Worker can create just-in-time runners, report eligibility failures, and cancel a job whose runner died before it could report back to GitHub.
 
 ## License
 

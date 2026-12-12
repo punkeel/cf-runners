@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { z } from "zod";
 
 import {
+  cancelGitHubJob,
   deleteGitHubRunner,
   provisionRunner,
   type GitHubRunnerEnvironment,
@@ -219,5 +220,34 @@ describe("provisionRunner", () => {
     const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 422 }));
 
     await expect(deleteGitHubRunner(credentials, 123, { fetch })).resolves.toEqual({ kind: "busy" });
+  });
+
+  it("cancels the abandoned job through the GitHub API", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+
+    await expect(cancelGitHubJob(credentials, "150828698290", { fetch })).resolves.toEqual({ kind: "cancelled" });
+
+    expect(fetch).toHaveBeenCalledWith(
+      "https://api.github.com/repos/biw/cloudflare-github-actions-runner/actions/jobs/150828698290/cancel",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({
+          Authorization: "Bearer github-token",
+          "User-Agent": "cloudflare-github-actions-runner",
+        }),
+      }),
+    );
+  });
+
+  it("treats a cancellation conflict as an already-completed job", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 409 }));
+
+    await expect(cancelGitHubJob(credentials, "1", { fetch })).resolves.toEqual({ kind: "already-completed" });
+  });
+
+  it("surfaces GitHub cancellation errors without throwing", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response(null, { status: 403 }));
+
+    await expect(cancelGitHubJob(credentials, "1", { fetch })).resolves.toEqual({ kind: "github-error", status: 403 });
   });
 });

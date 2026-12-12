@@ -1,7 +1,7 @@
 # Fork notes: punkeel/cf-runners
 
 Fork of [biw/cloudflare-github-actions-runner](https://github.com/biw/cloudflare-github-actions-runner)
-with two functional deltas:
+with four functional deltas:
 
 1. **The managed runner image can build and run Docker containers**, so jobs
    can do `wrangler deploy` (which builds and pushes Cloudflare container
@@ -80,6 +80,27 @@ end-to-end by a dedicated probe worker (2026-10-27):
 - Direct nft/iptables _probing_ commands once hung a probe in D-state;
   dockerd's own usage is unaffected. Avoid running `iptables`/`nft`
   commands in job steps out of caution.
+
+## Runner lifetime fixes (deltas 3 and 4)
+
+Two Cloudflare Container platform behaviours the upstream design does not
+cover, observed in production on 2026-12-12 (CI jobs SIGTERMed mid-run, then
+spinning `in_progress` on GitHub for ~10 minutes until GitHub's runner-loss
+watchdog concluded them):
+
+3. **The platform stops a Container shortly after its Durable Object becomes
+   inactive.** A runner's Durable Object receives no requests for the entire
+   job — the Actions runner talks to the Worker, never to its own Durable
+   Object — so the platform default killed runners after roughly 90 seconds.
+   `InstanceSizedContainer` now pins `setInactivityTimeout(6 h)` on every
+   `start()` and re-arms it in the constructor when the object is reconstructed
+   with the container still running; the SDK's `sleepAfter` remains the idle
+   backstop.
+4. **When a container stops before GitHub reports the job complete, the job
+   keeps running on GitHub.** Scheduler recovery now cancels the abandoned job
+   through the GitHub API (best-effort, never blocking recovery) so the
+   workflow ends immediately instead of waiting for GitHub's watchdog. This
+   needs the GitHub App's Actions permission set to read **and write**.
 
 ## Deploying this fork
 
