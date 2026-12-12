@@ -2,9 +2,9 @@ import { Container } from "@cloudflare/containers";
 
 /**
  * The per-start instance resources accepted by the raw Durable Object
- * `ctx.container.start()` API. The pinned `@cloudflare/containers` SDK does
- * not expose this option, although the platform types already define the
- * resource tuple as `ContainerStartResources`.
+ * `ctx.container.start()` API. The pinned `@cloudflare/containers` SDK does not
+ * expose this option, although the platform types already define the resource
+ * tuple as `ContainerStartResources`.
  */
 export type ContainerInstanceSpec = ContainerStartResources;
 
@@ -21,6 +21,19 @@ type InstanceStartConfig = ContainerStartupOptions & {
   image?: string;
   instance?: ContainerInstanceSpec;
 };
+
+/**
+ * The platform stops a Container shortly after its Durable Object becomes
+ * inactive unless `setInactivityTimeout()` pins a longer window
+ * (https://developers.cloudflare.com/containers/api/durable-object-container/#setinactivitytimeout).
+ *
+ * A runner's Durable Object receives no requests for the entire job — the
+ * Actions runner talks to the Worker, never to its own Durable Object — so the
+ * platform default SIGTERMs mid-job runners after ~90 seconds. GitHub jobs can
+ * run for six hours, so pin the maximum job length and keep the SDK's
+ * `sleepAfter` as the idle backstop for containers that never exit.
+ */
+const RUNNER_INACTIVITY_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 
 function withInstance(
   config: ContainerStartupOptions,
@@ -54,12 +67,35 @@ export abstract class InstanceSizedContainer<Env = unknown> extends Container<En
   private pendingInstance?: ContainerInstanceSpec;
   private startWrapperInstalled = false;
 
+  constructor(ctx: DurableObjectState, env: Env) {
+    // SAFETY: the SDK constructor types its first parameter as the protected
+    // DurableObject['ctx']; the runtime passes the same DurableObjectState
+    // object that reaches this constructor, so the type views are equivalent.
+    super(ctx as ConstructorParameters<typeof Container>[0], env);
+    // `setInactivityTimeout` state does not survive a Durable Object restart
+    // (for example a deployment while the job is still running), so re-arm it
+    // whenever the container is already up when the object is reconstructed.
+    this.ctx.blockConcurrencyWhile(async () => {
+      const handle = this.ctx.container;
+      if (handle !== undefined && handle.running) {
+        await handle.setInactivityTimeout(RUNNER_INACTIVITY_TIMEOUT_MS);
+      }
+    });
+  }
+
   override async start(startOptions: InstanceSizedStartOptions, waitOptions?: ContainerWaitOptions) {
     const { instance, ...sdkOptions } = startOptions;
     this.installStartWrapper();
     this.pendingInstance = instance;
     try {
-      return await super.start(sdkOptions, waitOptions);
+      const result = await super.start(sdkOptions, waitOptions);
+      // The container is up; pin the inactivity timeout before the Durable
+      // Object goes quiet for the rest of the job.
+      const handle = this.ctx.container;
+      if (handle !== undefined) {
+        await handle.setInactivityTimeout(RUNNER_INACTIVITY_TIMEOUT_MS);
+      }
+      return result;
     } finally {
       this.pendingInstance = undefined;
     }

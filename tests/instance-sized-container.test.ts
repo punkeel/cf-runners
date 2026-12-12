@@ -34,19 +34,27 @@ vi.mock("@cloudflare/containers", () => {
 
 import { InstanceSizedContainer } from "../src/instance-sized-container";
 
-function containerHandle() {
+function containerHandle(options: { running?: boolean } = {}) {
   return {
-    running: false,
+    running: options.running ?? false,
     images: {
       runner:
         "registry.cloudflare.com/account/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     },
     start: vi.fn<(config?: RawStartConfig) => void>(),
+    setInactivityTimeout: vi.fn<(durationMs: number | bigint) => Promise<void>>().mockResolvedValue(undefined),
   };
 }
 
+function concurrencyMock() {
+  return vi.fn<(callback: () => Promise<void>) => Promise<void>>().mockImplementation(async (callback) => {
+    await callback();
+  });
+}
+
 function durableObjectState<const State extends object>(state: State): DurableObjectState<{}> {
-  // SAFETY: this test double supplies exactly the ctx.container handle consumed by the code under test.
+  // SAFETY: this test double supplies exactly the ctx.container handle and
+  // blockConcurrencyWhile consumed by the code under test.
   return state as DurableObjectState<{}>;
 }
 
@@ -60,7 +68,10 @@ describe("InstanceSizedContainer", () => {
   it("merges the per-start instance resources into every raw container start", async () => {
     const handle = containerHandle();
     const startSpy = handle.start;
-    const runner = new TestRunner(durableObjectState({ container: handle }), {});
+    const runner = new TestRunner(
+      durableObjectState({ container: handle, blockConcurrencyWhile: concurrencyMock() }),
+      {},
+    );
 
     await runner.startInstanceSized({ vcpu: 2, memoryMib: 8192, diskMb: 16000 });
 
@@ -79,7 +90,10 @@ describe("InstanceSizedContainer", () => {
   it("does not leak the instance resources after the start settles", async () => {
     const handle = containerHandle();
     const startSpy = handle.start;
-    const runner = new TestRunner(durableObjectState({ container: handle }), {});
+    const runner = new TestRunner(
+      durableObjectState({ container: handle, blockConcurrencyWhile: concurrencyMock() }),
+      {},
+    );
 
     await runner.startInstanceSized({ vcpu: 1, memoryMib: 6144, diskMb: 12000 });
     startSpy.mockClear();
@@ -96,5 +110,39 @@ describe("InstanceSizedContainer", () => {
       image:
         "registry.cloudflare.com/account/runner@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     });
+  });
+
+  it("pins the platform inactivity timeout when the container starts", async () => {
+    const handle = containerHandle();
+    const runner = new TestRunner(
+      durableObjectState({ container: handle, blockConcurrencyWhile: concurrencyMock() }),
+      {},
+    );
+
+    // The platform stops a Container shortly after its Durable Object goes
+    // idle; without a pinned timeout, mid-job runners are SIGTERMed.
+    await runner.startInstanceSized({ vcpu: 1, memoryMib: 4096, diskMb: 8000 });
+
+    expect(handle.setInactivityTimeout).toHaveBeenCalledWith(6 * 60 * 60 * 1000);
+  });
+
+  it("re-arms the inactivity timeout when the object restarts with the container running", () => {
+    const handle = containerHandle({ running: true });
+
+    expect(
+      new TestRunner(durableObjectState({ container: handle, blockConcurrencyWhile: concurrencyMock() }), {}),
+    ).toBeInstanceOf(TestRunner);
+
+    expect(handle.setInactivityTimeout).toHaveBeenCalledWith(6 * 60 * 60 * 1000);
+  });
+
+  it("does not touch the inactivity timeout before the container starts", () => {
+    const handle = containerHandle({ running: false });
+
+    expect(
+      new TestRunner(durableObjectState({ container: handle, blockConcurrencyWhile: concurrencyMock() }), {}),
+    ).toBeInstanceOf(TestRunner);
+
+    expect(handle.setInactivityTimeout).not.toHaveBeenCalled();
   });
 });
