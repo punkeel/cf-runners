@@ -268,12 +268,15 @@ export function classifyGitHubWebhookIntent(
     return { kind: "ignored" };
   }
 
+  if (payload.action === "completed") {
+    // A completed job carries no runner requirement: GitHub clears
+    // runner_name when the job concludes without its runner — a cancelled
+    // run, or a runner that went offline before reporting.
+    return { kind: "job-completed", jobId: String(jobId) };
+  }
   const assignedRunnerName = runnerName(payload);
   if (assignedRunnerName === undefined) {
     return { kind: "ignored" };
-  }
-  if (payload.action === "completed") {
-    return { kind: "job-completed", jobId: String(jobId) };
   }
   return {
     kind: "job-started",

@@ -317,6 +317,20 @@ describe("GitHub webhook handling", () => {
     expect(
       classifyGitHubWebhook(
         "workflow_job",
+        workflowJobPayload({
+          action: "completed",
+          workflow_job: {
+            id: 94035733534,
+            labels: ["cloudflare-ubuntu-latest"],
+            runner_name: null,
+          },
+        }),
+        expectedRepository,
+      ),
+    ).toEqual({ kind: "job-completed", jobId: "94035733534" });
+    expect(
+      classifyGitHubWebhook(
+        "workflow_job",
         workflowJobPayload({ workflow_job: { id: 42, labels: ["ubuntu-latest"] } }),
         expectedRepository,
       ),
@@ -330,10 +344,7 @@ describe("GitHub webhook handling", () => {
     ).toEqual({ kind: "ignored" });
   });
 
-  it("does not touch the scheduler for an unassigned or diagnostic completion", () => {
-    expect(
-      classifyGitHubWebhook("workflow_job", workflowJobPayload({ action: "completed" }), expectedRepository),
-    ).toEqual({ kind: "ignored" });
+  it("does not touch the scheduler for a diagnostic completion", () => {
     expect(
       classifyGitHubWebhook(
         "workflow_job",
@@ -348,6 +359,15 @@ describe("GitHub webhook handling", () => {
         expectedRepository,
       ),
     ).toEqual({ kind: "ignored" });
+  });
+
+  it("classifies a completed job whose runner is gone or never was", () => {
+    // GitHub clears runner_name when a job concludes without its runner: a
+    // cancelled run, or a runner that went offline before reporting. The
+    // scheduler still needs the delivery to release the job.
+    expect(
+      classifyGitHubWebhook("workflow_job", workflowJobPayload({ action: "completed" }), expectedRepository),
+    ).toEqual({ kind: "job-completed", jobId: "94035733533" });
   });
 
   it("captures GitHub's actual JIT runner assignment", () => {
